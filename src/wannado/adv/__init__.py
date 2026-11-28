@@ -11,7 +11,7 @@ from typing import Any
 
 from wannado.adv.attacks import ATTACK_EXPORTS, lazy_resolve
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 _SUBMODULES = frozenset(
     {
@@ -87,6 +87,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "detection_vanishing_loss": ("wannado.adv.adapters.tasks", "detection_vanishing_loss"),
     "embedding_cosine_loss": ("wannado.adv.adapters.tasks", "embedding_cosine_loss"),
     "evaluate_detection_robustness": ("wannado.adv.adapters.tasks", "evaluate_detection_robustness"),
+    "inspect_quantized_artifact": ("wannado.adv.adapters.deployment", "inspect_quantized_artifact"),
     "make_simulated_quantized_model": ("wannado.adv.adapters.deployment", "make_simulated_quantized_model"),
     "measure_out_of_band_ratio": ("wannado.adv.adapters.rf_wireless", "measure_out_of_band_ratio"),
     "measure_papr_db": ("wannado.adv.adapters.rf_wireless", "measure_papr_db"),
@@ -96,15 +97,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "wrap_onnx_model": ("wannado.adv.adapters.deployment", "wrap_onnx_model"),
     "wrap_torchscript_model": ("wannado.adv.adapters.deployment", "wrap_torchscript_model"),
     "wrap_tree_ensemble": ("wannado.adv.adapters.tasks", "wrap_tree_ensemble"),
-    # Conformity dossier, cryptographic digests, baseline regression & SARIF 2.1.0
+    # Conformity dossier, policy review, portable signed receipts & SARIF 2.1.0
     "ConformityDossier": ("wannado.adv.reporter.conformity", "ConformityDossier"),
     "STANDARDS_MAPPING": ("wannado.adv.reporter.conformity", "STANDARDS_MAPPING"),
     "build_conformity_dossier": ("wannado.adv.reporter.conformity", "build_conformity_dossier"),
+    "build_receipt_pack": ("wannado.adv.reporter.receipt", "build_receipt_pack"),
+    "compare_receipts": ("wannado.adv.reporter.receipt", "compare_receipts"),
     "compare_verdicts": ("wannado.adv.reporter.conformity", "compare_verdicts"),
     "compute_dataset_fingerprint": ("wannado.adv.reporter.conformity", "compute_dataset_fingerprint"),
     "compute_model_fingerprint": ("wannado.adv.reporter.conformity", "compute_model_fingerprint"),
     "export_sarif": ("wannado.adv.reporter.conformity", "export_sarif"),
+    "inspect_assets": ("wannado.adv.workspace.intake", "inspect_assets"),
+    "load_release_policy": ("wannado.adv.reporter.review", "load_release_policy"),
+    "render_review_html": ("wannado.adv.reporter.review", "render_review_html"),
+    "review_evidence": ("wannado.adv.reporter.review", "review_evidence"),
     "verify_dossier_integrity": ("wannado.adv.reporter.conformity", "verify_dossier_integrity"),
+    "verify_receipt": ("wannado.adv.reporter.receipt", "verify_receipt"),
     # AI Co-Pilot project inspection, SOTA planning, and ETA estimation
     "ModelContextProbe": ("wannado.adv.copilot", "ModelContextProbe"),
     "ProjectScan": ("wannado.adv.copilot", "ProjectScan"),
@@ -208,11 +216,13 @@ __all__ = [
     "bpda_eot",
     "build_conformity_dossier",
     "build_interactive_brief",
+    "build_receipt_pack",
     "build_registry_json",
     "certify_randomized_smoothing",
     "clamp_to_bounds",
     "clopper_pearson_lower",
     "coerce_clip_bounds",
+    "compare_receipts",
     "compare_verdicts",
     "compute_aurc_and_eps50",
     "compute_dataset_fingerprint",
@@ -243,11 +253,14 @@ __all__ = [
     "get_sota_lineage",
     "hopskipjump",
     "inject_lora_adapters",
+    "inspect_assets",
+    "inspect_quantized_artifact",
     "install_agent_kit",
     "iter_eval_batches",
     "jsma",
     "list_defenses",
     "load_catalog",
+    "load_release_policy",
     "lora_adversarial_train",
     "make_simulated_quantized_model",
     "mart_train",
@@ -275,7 +288,9 @@ __all__ = [
     "query_catalog",
     "random_init_perturbation",
     "recommend_suite",
+    "render_review_html",
     "resolve_eps_budget",
+    "review_evidence",
     "rfgsm",
     "scaffold_interface",
     "scan_project",
@@ -293,6 +308,7 @@ __all__ = [
     "uap",
     "unwrap_model_outputs",
     "verify_dossier_integrity",
+    "verify_receipt",
     "verify_robustness_gate",
     "vmi_fgsm",
     "vmifgsm",

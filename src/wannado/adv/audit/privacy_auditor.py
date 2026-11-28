@@ -149,10 +149,13 @@ class PrivacyAuditReport:
             f"  Tail Leakage   : TPR@1%FPR={self.mia_tpr_at_1pct_fpr * 100:.2f}%, TPR@5%FPR={self.mia_tpr_at_5pct_fpr * 100:.2f}%",
         ]
         if self.extraction_agreement_rate is not None:
-            lines.append(
-                f"  Extraction Risk: surrogate_agreement={self.extraction_agreement_rate * 100:.2f}% "
-                f"({self.extraction_queries_used} queries)"
-            )
+            if self.extraction_queries_used > 0:
+                lines.append(
+                    f"  Extraction Risk: surrogate_agreement={self.extraction_agreement_rate * 100:.2f}% "
+                    f"on held-out samples, query samples used for fitting={self.extraction_queries_used}"
+                )
+            else:
+                lines.append("  Extraction Risk: no fitting query samples recorded, held-out agreement unavailable")
         if self.red_flags:
             lines.append("  Red Flags:")
             lines.extend(f"    - {rf}" for rf in self.red_flags)

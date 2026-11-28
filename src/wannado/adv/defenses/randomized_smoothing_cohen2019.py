@@ -256,6 +256,7 @@ def gaussian_augmented_train(
 
     history: list[dict[str, float]] = []
     best_metric = float("-inf")
+    best_record: dict[str, float] | None = None
     best_state: dict[str, torch.Tensor] | None = None
     for ep in range(epochs):
         ep_loss = 0.0
@@ -286,6 +287,7 @@ def gaussian_augmented_train(
                 rec["eval_noisy_acc"] = float((predict_labels(model(xe_noisy)) == ye).float().mean().item())
             if save_best and rec["eval_noisy_acc"] >= best_metric:
                 best_metric = rec["eval_noisy_acc"]
+                best_record = rec
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         history.append(rec)
 
@@ -293,14 +295,15 @@ def gaussian_augmented_train(
         model.load_state_dict({k: v.to(dev) for k, v in best_state.items()})
 
     model.eval()
+    selected_record = best_record if best_record is not None else history[-1]
     return DefenseTrainResult(
         defense_id=META.id,
         model=model,
         epochs_run=epochs,
         elapsed_seconds=time.perf_counter() - t0,
         history=history,
-        final_clean_acc=history[-1].get("eval_clean_acc") if history else None,
-        final_adv_acc=history[-1].get("eval_noisy_acc") if history else None,
+        final_clean_acc=selected_record.get("eval_clean_acc"),
+        final_adv_acc=selected_record.get("eval_noisy_acc"),
         extra={"sigma": float(sigma), "lr": lr},
         citation=META.to_dict()["citation"],
     )
@@ -357,6 +360,12 @@ def smooth_predict(
     two-sided binomial hypothesis test and returns ``-1`` (ABSTAIN) when the top-2 margin is not
     statistically significant at level ``alpha``.
     """
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}.")
+    if not math.isfinite(sigma) or sigma < 0:
+        raise ValueError(f"sigma must be finite and nonnegative, got {sigma}.")
+    if alpha is not None and not (0 < alpha < 1):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}.")
     orig_dev = x.device
     eval_dev = infer_model_device(model_or_fn, orig_dev)
     x_clean = x.detach().to(eval_dev)
@@ -375,8 +384,8 @@ def smooth_predict(
             )
             ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
             best_c, n_a = ranked[0]
-            if alpha is not None and len(ranked) >= 2:
-                n_b = ranked[1][1]
+            if alpha is not None:
+                n_b = ranked[1][1] if len(ranked) > 1 else 0
                 if _binomial_two_sided_pvalue_p05(n_a, n_a + n_b) > float(alpha):
                     preds.append(-1)
                     continue
@@ -399,8 +408,10 @@ def certify_randomized_smoothing(
     seed: int = 42,
 ) -> SmoothingCertificationResult:
     """Certify exact L2 robustness radii via Cohen et al. (ICML 2019) Algorithm 1 (CERTIFY)."""
-    if sigma <= 0.0:
-        raise ValueError(f"sigma must be > 0, got {sigma}.")
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise ValueError(f"sigma must be finite and > 0, got {sigma}.")
+    if x.ndim == 0 or x.shape[0] == 0:
+        raise ValueError("Certification requires at least one sample.")
     if n0 < 1 or n < 1:
         raise ValueError(f"n0 and n must be >= 1, got n0={n0}, n={n}.")
     if not (0.0 < alpha < 0.5):
@@ -446,7 +457,7 @@ def certify_randomized_smoothing(
                 preds.append(-1)
                 radii.append(0.0)
 
-    n_total = max(len(preds), 1)
+    n_total = len(preds)
     abstain_rate = float(sum(1 for p in preds if p == -1) / n_total)
     sorted_r = sorted(radii)
     mid = len(sorted_r) // 2
@@ -458,20 +469,25 @@ def certify_randomized_smoothing(
     mean_r = float(sum(radii) / n_total)
 
     clean_smoothed_acc: float | None = None
-    cert_at_radii: dict[str, float] = {}
+    correct: list[bool] | None = None
     if y is not None:
         y_list = [int(v) for v in y.detach().cpu().reshape(-1).tolist()]
         correct = [p != -1 and p == yt for p, yt in zip(preds, y_list, strict=True)]
-        clean_smoothed_acc = float(sum(correct) / n_total)
-        for rad in radii_grid:
-            cert_at_radii[f"{float(rad):.3g}"] = float(
-                sum(1 for ok, r in zip(correct, radii, strict=True) if ok and r >= float(rad)) / n_total
-            )
-    else:
-        for rad in radii_grid:
-            cert_at_radii[f"{float(rad):.3g}"] = float(
-                sum(1 for p, r in zip(preds, radii, strict=True) if p != -1 and r >= float(rad)) / n_total
-            )
+        clean_smoothed_acc = sum(correct) / n_total
+
+    cert_at_radii: dict[str, float] = {}
+    coverage_at_radii: dict[str, float] = {}
+    for rad in radii_grid:
+        radius = float(rad)
+        if not math.isfinite(radius) or radius < 0:
+            raise ValueError(f"Each radius must be finite and nonnegative, got {rad}.")
+        key = f"{radius:.3g}"
+        if float(key) != radius:
+            key = repr(radius)
+        covered = [p != -1 and r >= radius for p, r in zip(preds, radii, strict=True)]
+        coverage_at_radii[key] = sum(covered) / n_total
+        if correct is not None:
+            cert_at_radii[key] = sum(ok and cov for ok, cov in zip(correct, covered, strict=True)) / n_total
 
     return SmoothingCertificationResult(
         defense_id=META.id,
@@ -485,6 +501,7 @@ def certify_randomized_smoothing(
         median_certified_radius=median_r,
         mean_certified_radius=mean_r,
         certified_acc_at_radii=cert_at_radii,
+        certified_coverage_at_radii=coverage_at_radii,
         predictions=preds,
         radii=radii,
         elapsed_seconds=time.perf_counter() - t0,

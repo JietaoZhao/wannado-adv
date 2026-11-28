@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import inspect
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--signing-key", default=None, dest="signing_key", help="Optional HMAC-SHA256 key to sign conformity_dossier.json.")
     p_ver.add_argument("--check-backdoor", action="store_true", dest="check_backdoor", help="Run Neural Cleanse MAD + STRIP Trojan scan.")
     p_ver.add_argument("--check-quant", action="store_true", dest="check_quant", help="Run simulated INT8 quantization-shift differential red-team.")
+    p_ver.add_argument("--improvement-criteria", default=None, dest="improvement_criteria", help="Optional JSON file binding pre-measurement improvement criteria before red-teaming.")
+    p_ver.add_argument("--improvement-metric", default=None, dest="improvement_metric", help="Optional pre-measurement improvement metric (e.g. robust_acc, clean_acc, output_drift).")
+    p_ver.add_argument("--min-gain", type=float, default=None, dest="min_gain", help="Optional pre-measurement minimum gain threshold (> 0).")
+    p_ver.add_argument("--improvement-direction", default=None, choices=["higher", "lower"], dest="improvement_direction", help="Optional pre-measurement improvement direction ('higher' or 'lower').")
     p_ver.add_argument("--json", action="store_true", dest="as_json")
 
     # 11. arsenal
@@ -161,12 +166,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_ars.add_argument("--json", action="store_true", dest="as_json")
 
+    # 12. Asset intake, policy review, and portable signed receipt packs
+    from wannado.adv.cli_product import add_product_commands
+
+    add_product_commands(sub)
+
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    from wannado.adv.cli_product import run_product_command
+
+    product_rc = run_product_command(args)
+    if product_rc is not None:
+        return product_rc
 
     if args.command == "inspect":
         scan = scan_project(args.project_dir)
@@ -261,7 +277,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "init-agent":
-        written = install_agent_kit(project_dir=args.project_dir, ide=args.ide)
+        try:
+            written = install_agent_kit(project_dir=args.project_dir, ide=args.ide)
+        except ValueError as error:
+            print(f"wannado-adv init-agent: {error}", file=sys.stderr)
+            return 2
         print(f"Installed wannado-adv AI Co-Pilot skill/rules for ide='{args.ide}':")
         for role, path in written.items():
             print(f"  - {role}: {path}")
@@ -309,6 +329,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             v_peek = _load_victim_from_interface(Path(args.interface_path), device=args.device, num_samples=args.samples)
             if isinstance(v_peek.model_or_fn, _nn.Module):
                 quant_model = make_simulated_quantized_model(v_peek.model_or_fn, bits=8, mode="weight_int")
+        imp_crit_arg: dict[str, Any] | str | None = None
+        if args.improvement_criteria is not None:
+            raw_obj = json.loads(Path(args.improvement_criteria).resolve().read_text(encoding="utf-8"))
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("improvement_criteria"), dict):
+                imp_crit_arg = dict(raw_obj["improvement_criteria"])
+            elif isinstance(raw_obj, dict):
+                imp_crit_arg = dict(raw_obj)
+            else:
+                imp_crit_arg = args.improvement_criteria
+        if (
+            args.improvement_metric is not None
+            or args.min_gain is not None
+            or args.improvement_direction is not None
+        ):
+            merged_crit: dict[str, Any] = dict(imp_crit_arg) if isinstance(imp_crit_arg, dict) else {}
+            if args.improvement_metric is not None:
+                merged_crit["metric"] = args.improvement_metric
+            if args.min_gain is not None:
+                merged_crit["min_gain"] = args.min_gain
+            if args.improvement_direction is not None:
+                merged_crit["direction"] = args.improvement_direction
+            imp_crit_arg = merged_crit
+
         rep = verify_robustness_gate(
             interface_path=args.interface_path,
             device=args.device,
@@ -331,6 +374,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             signing_key=args.signing_key,
             run_backdoor_audit=args.check_backdoor,
             quantized_model_or_fn=quant_model,
+            improvement_criteria=imp_crit_arg,
             verbose=not args.as_json,
         )
         print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False) if args.as_json else rep.format_report())

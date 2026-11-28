@@ -126,6 +126,7 @@ class RedTeamReport:
     audit: AuditReport | None = None
     records: list[AttackRunRecord] = field(default_factory=list)
     elapsed_seconds: float = 0.0
+    evaluated_dataset_fingerprint: dict[str, Any] | None = None
 
     def to_evaluation_report(self) -> EvaluationReport:
         """Convert into a standard ``EvaluationReport`` for LaTeX/BibTeX export compatibility."""
@@ -494,17 +495,43 @@ def auto_red_team(
     )
     total_n = 0
 
-    # 1. Clean pass across all chunks (streaming in O(batch_size) memory)
+    # 1. Clean pass across all chunks (streaming in O(batch_size) memory) + full evaluated dataset digest
+    import hashlib as _hashlib
+    import json as _json
+
+    from wannado.adv.reporter.conformity import _dense_tensor_bytes
+
     is_classification = False
     is_hard_label_only = False
     clean_correct_chunks: list[torch.Tensor] = []
     clean_outs_chunks: list[torch.Tensor] = []
     clean_mse_sum = 0.0
     clean_mse_applicable = True
+    _fp_schemas = _hashlib.sha256()
+    _fp_inputs = _hashlib.sha256()
+    _fp_labels = _hashlib.sha256()
+    _fp_shape: list[int] = []
+    _fp_x_dtype = ""
+    _fp_y_dtype = ""
+    _fp_ok = True
 
     with eval_mode(deployed_victim), torch.no_grad():
         for b_idx, (xb_raw, yb_raw) in enumerate(batch_iter()):
-            total_n += int(xb_raw.shape[0])
+            b_n = int(xb_raw.shape[0])
+            total_n += b_n
+            if _fp_ok and b_n > 0:
+                try:
+                    if not _fp_x_dtype:
+                        _fp_shape = list(xb_raw.shape[1:])
+                        _fp_x_dtype = str(xb_raw.dtype)
+                        _fp_y_dtype = str(yb_raw.dtype)
+                    _sch = [str(xb_raw.dtype), list(xb_raw.shape[1:]), str(yb_raw.dtype), list(yb_raw.shape[1:])]
+                    _rec = _json.dumps(_sch, separators=(",", ":")).encode("ascii") + b"\n"
+                    _fp_schemas.update(_rec * b_n)
+                    _fp_inputs.update(_dense_tensor_bytes(xb_raw))
+                    _fp_labels.update(_dense_tensor_bytes(yb_raw))
+                except (TypeError, ValueError):
+                    _fp_ok = False
             xb = xb_raw.to(eval_device)
             yb = yb_raw.to(eval_device)
             out = unwrap_model_outputs(deployed_victim(xb))
@@ -918,6 +945,21 @@ def auto_red_team(
 
     aurc, eps_50 = compute_aurc_and_eps50(curve_points, clean_acc=clean_acc)
 
+    evaluated_dataset_fp: dict[str, Any] | None = None
+    if _fp_ok and total_n > 0:
+        _fp_full = _hashlib.sha256(b"wannado-eval-full-v1\0")
+        for _stream in (_fp_schemas, _fp_inputs, _fp_labels):
+            _fp_full.update(_stream.digest())
+        evaluated_dataset_fp = {
+            "scheme": "wannado-eval-full-v1",
+            "all_evaluated_samples": True,
+            "num_samples_hashed": int(total_n),
+            "sample_shape": _fp_shape,
+            "x_dtype": _fp_x_dtype,
+            "y_dtype": _fp_y_dtype,
+            "sha256": _fp_full.hexdigest(),
+        }
+
     return RedTeamReport(
         model_name=model_name,
         dataset_name=dataset_name,
@@ -951,6 +993,7 @@ def auto_red_team(
         audit=audit_rep,
         records=records,
         elapsed_seconds=time.perf_counter() - t_start,
+        evaluated_dataset_fingerprint=evaluated_dataset_fp,
     )
 
 

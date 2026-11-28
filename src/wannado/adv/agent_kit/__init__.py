@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import codecs
+import re
 from pathlib import Path
 
 AGENT_KIT_DIR = Path(__file__).resolve().parent
 SKILL_PATH = AGENT_KIT_DIR / "SKILL.md"
 TEMPLATES_DIR = AGENT_KIT_DIR / "templates"
 
-_START_MARKER = "<!-- wannado-adv:start -->"
-_END_MARKER = "<!-- wannado-adv:end -->"
+_START_MARKER = b"<!-- wannado-adv:start -->"
+_END_MARKER = b"<!-- wannado-adv:end -->"
 
 
 def load_skill_text() -> str:
@@ -17,22 +19,37 @@ def load_skill_text() -> str:
     return SKILL_PATH.read_text(encoding="utf-8")
 
 
-def _upsert_marked_block(target_file: Path, section_body: str) -> Path:
-    """Insert or cleanly update a marked wannado-adv instruction block without clobbering user text."""
-    block = f"{_START_MARKER}\n{section_body.strip()}\n{_END_MARKER}\n"
-    if target_file.exists():
-        existing = target_file.read_text(encoding="utf-8")
-        if _START_MARKER in existing and _END_MARKER in existing:
-            pre, rest = existing.split(_START_MARKER, 1)
-            _, post = rest.split(_END_MARKER, 1)
-            new_text = pre + block + post.lstrip("\n")
-        else:
-            sep = "\n\n" if existing and not existing.endswith("\n\n") else ("\n" if existing and not existing.endswith("\n") else "")
-            new_text = existing + sep + block
-    else:
-        new_text = block
-    target_file.write_text(new_text, encoding="utf-8")
-    return target_file
+def _render_marked_file(target: Path, template: Path) -> bytes:
+    """Prepare a merged document; only standalone marker lines delimit managed content."""
+    original = target.read_bytes() if target.exists() else b""
+    bom = codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b""
+    contents = original[len(bom):]
+    lines = contents.splitlines(keepends=True)
+    markers = []
+    for index, line in enumerate(lines):
+        marker = line.strip(b" \t\r\n")
+        if marker in (_START_MARKER, _END_MARKER):
+            markers.append((index, marker))
+    body = template.read_bytes().strip().splitlines()
+    if markers:
+        if [marker for _, marker in markers] != [_START_MARKER, _END_MARKER]:
+            raise ValueError(
+                f"Invalid wannado-adv markers in {target}: expected one start line followed by one end line."
+            )
+        start, end = markers[0][0], markers[1][0]
+        opening_line = lines[start]
+        newline = opening_line[len(opening_line.rstrip(b"\r\n")):]
+        prefix = b"".join(lines[:start + 1])
+        suffix = b"".join(lines[end:])
+        return bom + prefix + newline.join(body) + newline + suffix
+
+    first_break = re.search(rb"\r\n|\r|\n", contents)
+    newline = first_break.group() if first_break else b"\n"
+    block = newline.join([_START_MARKER, *body, _END_MARKER, b""])
+    separator = b""
+    if contents and not contents.endswith(newline * 2):
+        separator = newline if contents.endswith(newline) else newline * 2
+    return original + separator + block
 
 
 def install_agent_kit(
@@ -53,51 +70,34 @@ def install_agent_kit(
         raise ValueError(f"Unsupported ide '{ide}'. Expected one of {valid_ides}.")
 
     root = Path(project_dir).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    skill_text = load_skill_text()
-    written: dict[str, Path] = {}
+    skill = SKILL_PATH.read_bytes()
+    planned: dict[str, tuple[Path, bytes]] = {}
 
     if ide in ("all", "universal", "cursor", "codex"):
-        uni_skill = root / ".agents" / "skills" / "wannado-adv" / "SKILL.md"
-        uni_skill.parent.mkdir(parents=True, exist_ok=True)
-        uni_skill.write_text(skill_text, encoding="utf-8")
-        written["universal_skill"] = uni_skill
+        planned["universal_skill"] = (root / ".agents/skills/wannado-adv/SKILL.md", skill)
 
     if ide in ("all", "antigravity"):
-        ag_skill = root / ".agent" / "skills" / "wannado-adv" / "SKILL.md"
-        ag_skill.parent.mkdir(parents=True, exist_ok=True)
-        ag_skill.write_text(skill_text, encoding="utf-8")
-        written["antigravity_skill"] = ag_skill
+        planned["antigravity_skill"] = (root / ".agent/skills/wannado-adv/SKILL.md", skill)
 
     if ide in ("all", "cursor"):
-        cursor_rule = root / ".cursor" / "rules" / "wannado-adv.mdc"
-        cursor_rule.parent.mkdir(parents=True, exist_ok=True)
-        cursor_rule.write_text(
-            (TEMPLATES_DIR / "cursor_wannado_adv.mdc").read_text(encoding="utf-8"),
-            encoding="utf-8",
+        planned["cursor_rule"] = (
+            root / ".cursor/rules/wannado-adv.mdc",
+            (TEMPLATES_DIR / "cursor_wannado_adv.mdc").read_bytes(),
         )
-        written["cursor_rule"] = cursor_rule
 
     if ide in ("all", "claude"):
-        cl_skill = root / ".claude" / "skills" / "wannado-adv" / "SKILL.md"
-        cl_skill.parent.mkdir(parents=True, exist_ok=True)
-        cl_skill.write_text(skill_text, encoding="utf-8")
-        written["claude_skill"] = cl_skill
+        planned["claude_skill"] = (root / ".claude/skills/wannado-adv/SKILL.md", skill)
+        claude_md = root / "CLAUDE.md"
+        planned["claude_md"] = (claude_md, _render_marked_file(claude_md, TEMPLATES_DIR / "CLAUDE.md"))
 
-        claude_md = _upsert_marked_block(
-            root / "CLAUDE.md",
-            (TEMPLATES_DIR / "CLAUDE.md").read_text(encoding="utf-8"),
-        )
-        written["claude_md"] = claude_md
+    if ide != "claude":
+        agents_md = root / "AGENTS.md"
+        planned["agents_md"] = (agents_md, _render_marked_file(agents_md, TEMPLATES_DIR / "AGENTS.md"))
 
-    if ide in ("all", "universal", "cursor", "codex", "antigravity"):
-        agents_md = _upsert_marked_block(
-            root / "AGENTS.md",
-            (TEMPLATES_DIR / "AGENTS.md").read_text(encoding="utf-8"),
-        )
-        written["agents_md"] = agents_md
-
-    return written
+    for target, content in planned.values():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return {key: target for key, (target, _) in planned.items()}
 
 
 __all__ = [

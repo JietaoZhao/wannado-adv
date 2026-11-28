@@ -10,7 +10,7 @@
     1. Autograd connectivity & vanishing/shattered gradient check (CE vs Margin).
     2. Iterative optimization dominance: iterative white-box <= single-step FGSM.
     3. Random-noise baseline: worst-case white-box <= uniform random search in ball.
-    4. Softmax saturation detector: compares APGD-CE against scale-invariant APGD-DLR.
+    4. Softmax saturation warning: may reflect a gradient disparity or an observed accuracy gap.
     5. Gradient obfuscation trap: verifies score-based black-box (Square Attack)
        does NOT materially outperform white-box gradient attacks.
     6. Perturbation-budget monotonicity sweep: larger eps / JSR cannot improve accuracy.
@@ -96,6 +96,20 @@ class AuditReport:
             lines.append("Recommendations:")
             lines.extend(f"  - {rec}" for rec in self.recommendations)
         return "\n".join(lines)
+
+
+def _format_saturation_warning(
+    *, gradient_norms: tuple[float, float] | None, robust_accuracies: tuple[float, float] | None
+) -> str:
+    """Describe the evidence for each triggered saturation check."""
+    parts = ["Softmax saturation warning."]
+    if gradient_norms is not None:
+        ce, margin = gradient_norms
+        parts.append(f"Mean input-gradient L2 norms: CE={ce:.4g}, margin={margin:.4g}.")
+    if robust_accuracies is not None:
+        ce_acc, dlr_acc = robust_accuracies
+        parts.append(f"Observed robust accuracies: CE={ce_acc:.4g}, DLR={dlr_acc:.4g}.")
+    return " ".join(parts)
 
 
 def _eval_acc(
@@ -572,7 +586,8 @@ def audit_robustness(
     ce_vanished_vs_margin = (
         margin_grad_mean is not None and margin_grad_mean > 1e-4 and ce_grad_mean < 1e-7
     )
-    softmax_saturated = (apgd_ce_acc - apgd_dlr_acc > tol_bb) or ce_vanished_vs_margin
+    accuracy_gap_exceeded = apgd_ce_acc - apgd_dlr_acc > tol_bb
+    softmax_saturated = accuracy_gap_exceeded or ce_vanished_vs_margin
     no_softmax_saturation = not softmax_saturated
     autograd_healthy = (
         autograd_ok and ((zero_grad_frac <= 0.5) or ce_vanished_vs_margin) and err_dlr is None
@@ -611,7 +626,10 @@ def audit_robustness(
     if softmax_saturated:
         red_flags.append("softmax_saturation_masking")
         recommendations.append(
-            "Softmax saturation detected (APGD-DLR / Margin outperforms CE). Do NOT report CE-PGD accuracy as robustness."
+            _format_saturation_warning(
+                gradient_norms=(ce_grad_mean, margin_grad_mean) if ce_vanished_vs_margin else None,
+                robust_accuracies=(apgd_ce_acc, apgd_dlr_acc) if accuracy_gap_exceeded else None,
+            )
         )
     if not deterministic_or_eot_verified:
         red_flags.append("stochastic_defense_requires_eot")

@@ -154,7 +154,19 @@ def compute_segmentation_metrics(
     *,
     num_classes: int | None = None,
 ) -> dict[str, float]:
-    """Compute exact pixel accuracy and macro mean IoU (mIoU) over ``(B, C, H, W)`` predictions."""
+    """Compute pixel accuracy and macro IoU over spatially aligned class-ID masks.
+
+    A target may omit a singleton batch axis or include a singleton channel axis.
+    """
+    if logits.ndim < 2 or logits.numel() == 0:
+        raise ValueError("Segmentation logits require a nonempty (B, C, ...) shape.")
+    expected_shape = (logits.shape[0], *logits.shape[2:])
+    if logits.shape[0] == 1 and target_mask.shape == logits.shape[2:]:
+        target_mask = target_mask.unsqueeze(0)
+    elif target_mask.ndim == logits.ndim and target_mask.shape[1] == 1:
+        target_mask = target_mask.squeeze(1)
+    if target_mask.shape != expected_shape:
+        raise ValueError(f"Target mask shape must match {expected_shape}, got {tuple(target_mask.shape)}.")
     preds = logits.argmax(dim=1).reshape(-1).to(torch.long)
     tgt = target_mask.reshape(-1).to(torch.long)
     c = int(num_classes) if num_classes is not None else int(logits.shape[1])

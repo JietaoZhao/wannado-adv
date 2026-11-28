@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
@@ -86,11 +87,19 @@ STANDARDS_MAPPING: dict[str, dict[str, Any]] = {
 def map_flag_to_standards(flag: str) -> dict[str, Any]:
     """Map any wannado-adv gate red flag to NIST AI 100-2, MITRE ATLAS, and EU AI Act Art. 15."""
     lower = flag.lower()
+    if lower.startswith("privacy:"):
+        # Classify the rule name; its diagnostic text can mention unrelated checks.
+        rule = lower.partition(":")[2].split("(", 1)[0]
+        if rule.startswith("extraction"):
+            return dict(STANDARDS_MAPPING["privacy_extraction"])
+        if rule.startswith(("mia_", "membership")) or rule == "mia":
+            return dict(STANDARDS_MAPPING["privacy_mia"])
+        return {**STANDARDS_MAPPING["privacy_mia"], "nist_ai_100_2": "Unspecified", "mitre_atlas": []}
     if lower.startswith("backdoor:") or "trojan" in lower or "strip" in lower:
         return dict(STANDARDS_MAPPING["backdoor_poisoning"])
-    if lower.startswith("privacy:extraction") or "extraction" in lower:
+    if "extraction" in lower:
         return dict(STANDARDS_MAPPING["privacy_extraction"])
-    if lower.startswith("privacy:") or "mia" in lower:
+    if "mia" in lower:
         return dict(STANDARDS_MAPPING["privacy_mia"])
     if lower.startswith("quant:") or "quantization" in lower:
         return dict(STANDARDS_MAPPING["quantization_shift"])
@@ -103,39 +112,163 @@ def map_flag_to_standards(flag: str) -> dict[str, Any]:
     return dict(STANDARDS_MAPPING["evasion_whitebox"])
 
 
-def compute_model_fingerprint(model_or_fn: Any) -> dict[str, Any]:
-    """Compute a deterministic SHA-256 fingerprint of model weights or runtime artifact."""
+def _dense_tensor_bytes(tensor: torch.Tensor) -> bytes:
+    """Read logical values in C order without converting the source dtype."""
+    if tensor.layout != torch.strided or tensor.is_quantized or tensor.is_meta:
+        raise ValueError("Fingerprinting requires a dense, materialized, non-quantized tensor.")
+    dense = tensor.detach().cpu().resolve_conj().resolve_neg().contiguous()
+    # The new trailing axis has unit stride even for scalars and singleton slices.
+    return dense.unsqueeze(-1).view(torch.uint8).numpy().tobytes()
+
+
+def _resolve_loaded_file_identity(model_or_fn: Any) -> dict[str, Any] | None:
+    """Resolve load-time-bound file bytes identity without re-opening mutable disk paths."""
+    seen: set[int] = set()
+    cur: Any = model_or_fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        raw_sha = getattr(cur, "loaded_file_sha256", None)
+        if isinstance(raw_sha, str) and len(raw_sha) == 64:
+            file_name = getattr(cur, "loaded_file_name", None)
+            if file_name is None:
+                raw_path = getattr(cur, "model_path", None)
+                file_name = Path(str(raw_path)).name if raw_path is not None else None
+            ext_files = getattr(cur, "external_data_files", None)
+            return {
+                "file_sha256": raw_sha,
+                "primary_file_sha256": getattr(cur, "primary_file_sha256", None) or raw_sha,
+                "external_data_files": list(ext_files) if ext_files else [],
+                "file_name": str(file_name) if file_name is not None else None,
+                "file_size_bytes": getattr(cur, "loaded_file_size", None),
+                "identity_source": str(getattr(cur, "identity_source", "loaded_file_bytes")),
+                "identity_bound_at": str(getattr(cur, "identity_bound_at", "model_load")),
+            }
+        next_obj = None
+        for attr in ("_base_model", "model", "module"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and cand is not cur:
+                next_obj = cand
+                break
+        cur = next_obj
+    return None
+
+
+def _resolve_degraded_file_identity(model_or_fn: Any) -> dict[str, Any] | None:
+    """Detect adapters that loaded via disk path fallback without complete file-byte binding."""
+    seen: set[int] = set()
+    cur: Any = model_or_fn
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        bound_at = getattr(cur, "identity_bound_at", None)
+        if isinstance(bound_at, str) and bound_at.startswith("degraded_"):
+            file_name = getattr(cur, "loaded_file_name", None)
+            if file_name is None:
+                raw_path = getattr(cur, "model_path", None)
+                file_name = Path(str(raw_path)).name if raw_path is not None else None
+            return {
+                "identity_bound_at": bound_at,
+                "identity_source": str(getattr(cur, "identity_source", "degraded_path_fallback")),
+                "primary_file_sha256": getattr(cur, "primary_file_sha256", None),
+                "file_name": str(file_name) if file_name is not None else None,
+            }
+        next_obj = None
+        for attr in ("_base_model", "model", "module"):
+            cand = getattr(cur, attr, None)
+            if cand is not None and cand is not cur:
+                next_obj = cand
+                break
+        cur = next_obj
+    return None
+
+
+def _hash_torch_module_state(model: nn.Module) -> tuple[str, int, int]:
     hasher = hashlib.sha256()
-    if isinstance(model_or_fn, nn.Module):
-        state = model_or_fn.state_dict()
-        param_count = 0
-        for key in sorted(state.keys()):
-            tensor = state[key].detach().cpu().contiguous()
-            hasher.update(key.encode("utf-8"))
-            hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
-            hasher.update(str(tensor.dtype).encode("utf-8"))
-            hasher.update(tensor.numpy().tobytes())
-            param_count += int(tensor.numel())
-        return {
-            "kind": "torch_module",
+    state = model.state_dict()
+    param_count = 0
+    for key in sorted(state.keys()):
+        tensor = state[key]
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(f"Cannot fingerprint non-tensor model state entry {key!r}.")
+        hasher.update(key.encode("utf-8"))
+        hasher.update(str(tuple(tensor.shape)).encode("utf-8"))
+        hasher.update(str(tensor.dtype).encode("utf-8"))
+        hasher.update(_dense_tensor_bytes(tensor))
+        param_count += int(tensor.numel())
+    return hasher.hexdigest(), len(state), param_count
+
+
+def compute_model_fingerprint(model_or_fn: Any) -> dict[str, Any]:
+    """Compute a deterministic SHA-256 fingerprint using load-bound file bytes or in-memory state."""
+    loaded_info = _resolve_loaded_file_identity(model_or_fn)
+    if loaded_info is not None:
+        file_sha = str(loaded_info["file_sha256"])
+        state_sha: str | None = None
+        num_tensors: int | None = None
+        num_elements: int | None = None
+        if isinstance(model_or_fn, nn.Module):
+            try:
+                state_sha, num_tensors, num_elements = _hash_torch_module_state(model_or_fn)
+            except (TypeError, ValueError):
+                state_sha = None
+        fp: dict[str, Any] = {
+            "kind": "file_artifact",
+            "identity_basis": "loaded_file_and_state" if state_sha is not None else "loaded_file_only",
+            "identity_bound_at": loaded_info["identity_bound_at"],
+            "identity_source": loaded_info["identity_source"],
             "class_name": type(model_or_fn).__name__,
-            "num_tensors": len(state),
-            "num_elements": param_count,
-            "sha256": hasher.hexdigest(),
+            "file_name": loaded_info["file_name"],
+            "file_size_bytes": loaded_info["file_size_bytes"],
+            "file_sha256": file_sha,
+            "loaded_file_sha256": file_sha,
+            "primary_file_sha256": loaded_info["primary_file_sha256"],
+            "state_sha256": state_sha,
+            "sha256": file_sha,
+        }
+        if loaded_info.get("external_data_files"):
+            fp["external_data_files"] = loaded_info["external_data_files"]
+        if num_tensors is not None:
+            fp["num_tensors"] = num_tensors
+            fp["num_elements"] = num_elements
+        return fp
+
+    degraded_info = _resolve_degraded_file_identity(model_or_fn)
+    if degraded_info is not None:
+        desc = (
+            f"degraded:{degraded_info['identity_source']}:{degraded_info['file_name']}:"
+            f"{degraded_info['primary_file_sha256']}"
+        )
+        return {
+            "kind": "degraded_file_artifact",
+            "identity_basis": "degraded_unverified_external_data",
+            "identity_bound_at": degraded_info["identity_bound_at"],
+            "identity_source": degraded_info["identity_source"],
+            "class_name": type(model_or_fn).__name__,
+            "file_name": degraded_info["file_name"],
+            "primary_file_sha256": degraded_info["primary_file_sha256"],
+            "file_sha256": None,
+            "loaded_file_sha256": None,
+            "state_sha256": None,
+            "sha256": hashlib.sha256(desc.encode("utf-8")).hexdigest(),
         }
 
-    artifact_path = getattr(model_or_fn, "model_path", None)
-    if artifact_path is not None and Path(str(artifact_path)).is_file():
-        p = Path(str(artifact_path))
-        hasher.update(p.read_bytes())
+    if isinstance(model_or_fn, nn.Module):
+        state_sha, num_tensors, param_count = _hash_torch_module_state(model_or_fn)
         return {
-            "kind": "file_artifact",
+            "kind": "torch_module",
+            "identity_basis": "state_dict_only",
+            "identity_bound_at": "fingerprint_time_in_memory",
+            "identity_source": "in_memory_state_dict",
             "class_name": type(model_or_fn).__name__,
-            "file_name": p.name,
-            "sha256": hasher.hexdigest(),
+            "num_tensors": num_tensors,
+            "num_elements": param_count,
+            "file_sha256": None,
+            "loaded_file_sha256": None,
+            "state_sha256": state_sha,
+            "sha256": state_sha,
         }
 
     # Deterministic fallback for sklearn / custom callable wrappers
+    hasher = hashlib.sha256()
     descriptor = f"{type(model_or_fn).__module__}.{type(model_or_fn).__qualname__}"
     est = getattr(model_or_fn, "estimator", None)
     if est is not None and hasattr(est, "get_params"):
@@ -146,34 +279,61 @@ def compute_model_fingerprint(model_or_fn: Any) -> dict[str, Any]:
     hasher.update(descriptor.encode("utf-8"))
     return {
         "kind": "callable_adapter",
+        "identity_basis": "descriptor_only",
+        "identity_bound_at": "fingerprint_time_descriptor",
+        "identity_source": "callable_descriptor_only",
+        "scope": "descriptor_only",
         "class_name": type(model_or_fn).__name__,
+        "file_sha256": None,
+        "loaded_file_sha256": None,
+        "state_sha256": None,
         "sha256": hasher.hexdigest(),
     }
+
+
+_DATASET_FINGERPRINT_LIMIT = 256
 
 
 def compute_dataset_fingerprint(
     x_or_loader: torch.Tensor | Iterable[tuple[torch.Tensor, torch.Tensor]],
     y: torch.Tensor | None = None,
     *,
-    max_samples: int = 256,
+    max_samples: int | None = _DATASET_FINGERPRINT_LIMIT,
+    scheme: str = "wannado-eval-slice-v2",
 ) -> dict[str, Any]:
-    """Compute a deterministic SHA-256 fingerprint over the evaluated data slice."""
-    hasher = hashlib.sha256()
+    """Hash the ordered input/label pairs, independent of their loader batch boundaries.
+
+    Version 2 hashes three streams: per-sample schema, input bytes, and label bytes.
+    Its digest is comparable only with fingerprints bearing the same scheme.
+    """
+    schemas = hashlib.sha256()
+    inputs = hashlib.sha256()
+    labels = hashlib.sha256()
     n_total = 0
     x_shape: tuple[int, ...] = ()
     x_dtype = ""
     y_dtype = ""
     for xb, yb in iter_eval_batches(x_or_loader, y, batch_size=64, max_samples=max_samples):
-        xc = xb.detach().cpu().contiguous()
-        yc = yb.detach().cpu().contiguous()
+        if xb.ndim == 0 or yb.ndim == 0 or xb.shape[0] != yb.shape[0]:
+            raise ValueError("Input and label batches must contain the same number of samples.")
+        count = int(xb.shape[0])
+        if count == 0:
+            continue
         if n_total == 0:
-            x_shape = tuple(int(s) for s in xc.shape[1:])
-            x_dtype = str(xc.dtype)
-            y_dtype = str(yc.dtype)
-        n_total += int(xc.shape[0])
-        hasher.update(xc.numpy().tobytes())
-        hasher.update(yc.numpy().tobytes())
+            x_shape = tuple(xb.shape[1:])
+            x_dtype = str(xb.dtype)
+            y_dtype = str(yb.dtype)
+        schema = [str(xb.dtype), list(xb.shape[1:]), str(yb.dtype), list(yb.shape[1:])]
+        record = json.dumps(schema, separators=(",", ":")).encode("ascii") + b"\n"
+        schemas.update(record * count)
+        inputs.update(_dense_tensor_bytes(xb))
+        labels.update(_dense_tensor_bytes(yb))
+        n_total += count
+    hasher = hashlib.sha256(scheme.encode("ascii") + b"\0")
+    for stream in (schemas, inputs, labels):
+        hasher.update(stream.digest())
     return {
+        "scheme": scheme,
         "num_samples_hashed": n_total,
         "sample_shape": list(x_shape),
         "x_dtype": x_dtype,
@@ -202,6 +362,22 @@ def get_git_provenance(repo_dir: str | Path | None = None) -> dict[str, Any]:
         return {"commit_sha": None, "branch": None, "dirty": None}
 
 
+def _metric_value(name: str, raw: Any) -> float | None:
+    """Read an optional JSON scalar, including numeric strings in legacy reports."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError(name)
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(name)
+    if name in ("worst_case_robust_acc", "clean_acc") and not 0 <= value <= 1:
+        raise ValueError(name)
+    if name == "worst_case_output_l2_drift" and value < 0:
+        raise ValueError(name)
+    return value
+
+
 def compare_verdicts(
     current: Mapping[str, Any],
     baseline: Mapping[str, Any],
@@ -210,61 +386,145 @@ def compare_verdicts(
     max_clean_regression: float = 0.02,
     max_drift_increase: float = 0.10,
 ) -> dict[str, Any]:
-    """Compare current verification summary against a prior baseline verdict to catch PR regressions."""
-    cur_s = current.get("summary", current)
-    base_s = baseline.get("summary", baseline)
-    regressions: list[str] = []
-    deltas: dict[str, float | None] = {}
+    """Compare shared decision metrics and fail if evidence required by the baseline is lost.
 
-    cur_rob = cur_s.get("worst_case_robust_acc")
-    base_rob = base_s.get("worst_case_robust_acc")
-    if cur_rob is not None and base_rob is not None:
-        d_rob = float(cur_rob) - float(base_rob)
-        deltas["worst_case_robust_acc_delta"] = round(d_rob, 6)
-        if d_rob < -abs(float(max_robust_regression)) - 1e-9:
-            regressions.append(
-                f"regression:worst_case_robust_acc_dropped:{d_rob:+.4f}<-{abs(float(max_robust_regression)):.4f}"
-            )
-
-    cur_clean = cur_s.get("clean_acc")
-    base_clean = base_s.get("clean_acc")
-    if cur_clean is not None and base_clean is not None:
-        d_clean = float(cur_clean) - float(base_clean)
-        deltas["clean_acc_delta"] = round(d_clean, 6)
-        if d_clean < -abs(float(max_clean_regression)) - 1e-9:
-            regressions.append(
-                f"regression:clean_acc_dropped:{d_clean:+.4f}<-{abs(float(max_clean_regression)):.4f}"
-            )
-
-    cur_aurc = cur_s.get("aurc")
-    base_aurc = base_s.get("aurc")
-    if cur_aurc is not None and base_aurc is not None:
-        deltas["aurc_delta"] = round(float(cur_aurc) - float(base_aurc), 6)
-
-    cur_drift = cur_s.get("worst_case_output_l2_drift")
-    base_drift = base_s.get("worst_case_output_l2_drift")
-    if cur_drift is not None and base_drift is not None:
-        d_drift = float(cur_drift) - float(base_drift)
-        deltas["output_l2_drift_delta"] = round(d_drift, 6)
-        if d_drift > abs(float(max_drift_increase)) + 1e-9:
-            regressions.append(
-                f"regression:output_l2_drift_increased:{d_drift:+.4f}>+{abs(float(max_drift_increase)):.4f}"
-            )
-
-    return {
-        "passed": len(regressions) == 0,
-        "deltas": deltas,
-        "regressions": regressions,
-        "tolerances": {
-            "max_robust_regression": float(max_robust_regression),
-            "max_clean_regression": float(max_clean_regression),
-            "max_drift_increase": float(max_drift_increase),
-        },
+    Flat legacy summaries are supported. AURC is descriptive and cannot decide a gate alone.
+    """
+    tolerances = {
+        "max_robust_regression": float(max_robust_regression),
+        "max_clean_regression": float(max_clean_regression),
+        "max_drift_increase": float(max_drift_increase),
     }
+    for name, tolerance in tolerances.items():
+        if not math.isfinite(tolerance):
+            raise ValueError(f"{name} must be finite.")
+
+    regressions: list[str] = []
+    deltas: dict[str, float] = {}
+    cur_s = current.get("summary", current) if isinstance(current, Mapping) else None
+    base_s = baseline.get("summary", baseline) if isinstance(baseline, Mapping) else None
+    if not isinstance(cur_s, Mapping) or not isinstance(base_s, Mapping):
+        regressions.append("regression:invalid_summary")
+        return {"passed": False, "deltas": deltas, "regressions": regressions, "tolerances": tolerances}
+
+    if cur_s.get("task_type") and base_s.get("task_type") and cur_s["task_type"] != base_s["task_type"]:
+        regressions.append("regression:incompatible_task_type")
+
+    # Only the first three metrics have a decision threshold. Legacy baselines may
+    # contain just one of them. New measurements can be added to later summaries.
+    metrics = (
+        ("worst_case_robust_acc", "worst_case_robust_acc", tolerances["max_robust_regression"]),
+        ("clean_acc", "clean_acc", tolerances["max_clean_regression"]),
+        ("worst_case_output_l2_drift", "output_l2_drift", tolerances["max_drift_increase"]),
+        ("aurc", "aurc", None),
+    )
+    compared_decision_metric = False
+    for metric, delta_name, limit in metrics:
+        try:
+            previous = _metric_value(metric, base_s.get(metric))
+            measured = _metric_value(metric, cur_s.get(metric))
+        except (TypeError, ValueError, OverflowError):
+            regressions.append(f"regression:invalid_metric:{metric}")
+            continue
+        if previous is None or measured is None:
+            if previous is not None and limit is not None:
+                regressions.append(f"regression:missing_current_metric:{metric}")
+            continue
+        delta = measured - previous
+        if not math.isfinite(delta):
+            regressions.append(f"regression:invalid_delta:{metric}")
+            continue
+        deltas[f"{delta_name}_delta"] = round(delta, 6)
+        if limit is None:
+            continue
+        compared_decision_metric = True
+        tolerance = abs(limit)
+        if metric == "worst_case_output_l2_drift":
+            if delta > tolerance + 1e-9:
+                regressions.append(f"regression:{delta_name}_increased:{delta:+.4f}>+{tolerance:.4f}")
+        elif delta < -tolerance - 1e-9:
+            regressions.append(f"regression:{delta_name}_dropped:{delta:+.4f}<-{tolerance:.4f}")
+
+    if not compared_decision_metric:
+        regressions.append("regression:no_comparable_decision_metrics")
+    return {"passed": not regressions, "deltas": deltas, "regressions": regressions, "tolerances": tolerances}
+
+
+_IMPROVEMENT_METRIC_ALIASES: dict[str, str] = {
+    "robust_acc": "worst_case_robust_acc",
+    "worst_case_robust_acc": "worst_case_robust_acc",
+    "clean_acc": "clean_acc",
+    "output_drift": "worst_case_output_l2_drift",
+    "output_l2_drift": "worst_case_output_l2_drift",
+    "drift": "worst_case_output_l2_drift",
+    "worst_case_output_l2_drift": "worst_case_output_l2_drift",
+}
 
 
 def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def normalize_improvement_criteria(
+    raw_criteria: Mapping[str, Any] | str | Path,
+    *,
+    default_metric: str = "worst_case_robust_acc",
+) -> dict[str, Any]:
+    """Normalize and validate an improvement criterion from a dict or JSON file."""
+    raw: dict[str, Any]
+    if isinstance(raw_criteria, (str, Path)):
+        p = Path(raw_criteria).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Improvement criteria JSON file not found: {p}")
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(loaded, Mapping):
+            raise TypeError("Improvement criteria JSON must be an object.")
+        inner = loaded.get("improvement_criteria")
+        raw = dict(inner) if isinstance(inner, Mapping) else dict(loaded)
+    elif isinstance(raw_criteria, Mapping):
+        raw = dict(raw_criteria)
+    else:
+        raise TypeError("improvement_criteria must be a mapping or path to a JSON file.")
+
+    raw_metric = str(raw.get("metric", default_metric)).strip()
+    metric = _IMPROVEMENT_METRIC_ALIASES.get(raw_metric, raw_metric)
+    if metric not in ("worst_case_robust_acc", "clean_acc", "worst_case_output_l2_drift"):
+        raise ValueError(
+            f"Unsupported improvement_criteria metric '{raw_metric}'. "
+            "Allowed: worst_case_robust_acc (robust_acc), clean_acc, worst_case_output_l2_drift (output_drift)."
+        )
+    default_dir = "lower" if metric == "worst_case_output_l2_drift" else "higher"
+    direction = str(raw.get("direction", default_dir)).lower()
+    if direction not in ("higher", "lower"):
+        raise ValueError(f"improvement_criteria direction must be 'higher' or 'lower', got {direction!r}.")
+    raw_gain = raw.get("min_gain", 1e-6)
+    if isinstance(raw_gain, bool):
+        raise TypeError("improvement_criteria min_gain must be a finite number > 0, not bool.")
+    min_gain = float(raw_gain)
+    if not math.isfinite(min_gain) or min_gain <= 0.0:
+        raise ValueError("improvement_criteria min_gain must be finite and strictly positive (> 0).")
+    return {
+        "metric": metric,
+        "direction": direction,
+        "min_gain": min_gain,
+        "require_model_change": bool(raw.get("require_model_change", True)),
+    }
+
+
+def build_pre_measurement_criteria_binding(
+    raw_criteria: Mapping[str, Any] | str | Path,
+    *,
+    default_metric: str = "worst_case_robust_acc",
+) -> dict[str, Any]:
+    """Bind normalized improvement criteria and its SHA-256 digest before measurement starts."""
+    norm = normalize_improvement_criteria(raw_criteria, default_metric=default_metric)
+    crit_sha = hashlib.sha256(_canonical_json_bytes(norm)).hexdigest()
+    return {
+        "criteria": norm,
+        "criteria_sha256": crit_sha,
+        "binding_stage": "pre_measurement",
+        "bound_before_measurement_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 @dataclass
@@ -285,6 +545,7 @@ class ConformityDossier:
     privacy_summary: dict[str, Any] | None = None
     quantization_summary: dict[str, Any] | None = None
     regression_diff: dict[str, Any] | None = None
+    pre_measurement_criteria: dict[str, Any] | None = None
     dossier_sha256: str = ""
     hmac_sha256: str | None = None
 
@@ -292,6 +553,8 @@ class ConformityDossier:
         raw = asdict(self)
         raw.pop("dossier_sha256", None)
         raw.pop("hmac_sha256", None)
+        if raw.get("pre_measurement_criteria") is None:
+            raw.pop("pre_measurement_criteria", None)
         return raw
 
     def seal(self, signing_key: str | bytes | None = None) -> ConformityDossier:
@@ -306,7 +569,10 @@ class ConformityDossier:
         return self
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        raw = asdict(self)
+        if raw.get("pre_measurement_criteria") is None:
+            raw.pop("pre_measurement_criteria", None)
+        return raw
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False) + "\n"
@@ -322,15 +588,25 @@ class ConformityDossier:
             f"- **HMAC Signature**: `{'SIGNED (' + self.hmac_sha256[:16] + '...)' if self.hmac_sha256 else 'unsigned (SHA-256 digest only)'}`",
         ]
         if self.model_fingerprint is not None:
+            label = (
+                "Model Descriptor Only" if self.model_fingerprint.get("kind") == "callable_adapter"
+                else "Model Fingerprint"
+            )
             lines.append(
-                f"- **Model Fingerprint**: `{self.model_fingerprint.get('class_name')}` "
+                f"- **{label}**: `{self.model_fingerprint.get('class_name')}` "
                 f"(SHA-256 `{str(self.model_fingerprint.get('sha256', ''))[:16]}...`)"
             )
-        if self.dataset_fingerprint is not None:
-            lines.append(
-                f"- **Eval Slice Fingerprint**: `N={self.dataset_fingerprint.get('num_samples_hashed')}` "
-                f"(SHA-256 `{str(self.dataset_fingerprint.get('sha256', ''))[:16]}...`)"
-            )
+        fp = self.dataset_fingerprint
+        if fp is not None:
+            if fp.get("status") == "unavailable":
+                lines.append(f"- **Eval Slice Evidence**: unavailable (`{fp['reason']}`).")
+            else:
+                count = str(fp["num_samples_hashed"])
+                label = "Supplied Dataset Fingerprint"
+                if fp.get("scope") == "reported_tensor_prefix":
+                    count += f" of {fp['reported_num_samples']} samples (cap {fp['max_samples']})"
+                    label = "Eval Slice Fingerprint"
+                lines.append(f"- **{label}**: `{count}` (SHA-256 `{fp['sha256'][:16]}...`)")
         if self.git_provenance.get("commit_sha"):
             lines.append(
                 f"- **Git Revision**: `{self.git_provenance['commit_sha'][:12]}` "
@@ -347,10 +623,15 @@ class ConformityDossier:
         )
         for pillar_name, info in self.pillar_coverage.items():
             st = str(info.get("status", "NOT_RUN"))
-            nist = str(info.get("nist_ai_100_2", "-"))
+            nist = ", ".join(info.get("nist_ai_100_2_categories", [])) or str(info.get("nist_ai_100_2", "-"))
             atlas = ", ".join(info.get("mitre_atlas", []))
             eu = ", ".join(info.get("eu_ai_act", []))
             lines.append(f"| `{pillar_name}` | **{st}** | `{nist}` | `{atlas}` | {eu} |")
+
+        privacy = self.pillar_coverage.get("privacy_mia_and_extraction", {})
+        if "assessments" in privacy and privacy.get("status") != "NOT_RUN":
+            detail = ", ".join(f"{name}={state}" for name, state in privacy["assessments"].items())
+            lines.extend(["", "- **Privacy assessments**: " + (detail or "Unspecified in the supplied report.")])
 
         if self.regression_diff is not None:
             lines.extend(["", "## 3. Baseline PR Regression Diff"])
@@ -372,6 +653,81 @@ class ConformityDossier:
         return "\n".join(lines)
 
 
+def _pillar_summary(report: Any | None) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    payload = dict(report.to_dict() if hasattr(report, "to_dict") else report)
+    # The wire format uses string keys, including class IDs in per-class statistics.
+    return json.loads(json.dumps(payload))
+
+
+def _privacy_coverage(summary: Mapping[str, Any], findings: list[dict[str, Any]]) -> dict[str, Any]:
+    """Describe recorded checks separately from blocking findings in the combined privacy pillar."""
+    flagged = {
+        finding["standards"]["nist_ai_100_2"] for finding in findings
+        if finding["source"] == "privacy_auditor" and finding["severity"] == "error"
+    }
+
+    def has_rate(field: str) -> bool:
+        value = summary.get(field)
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1
+
+    mia_measured = any(has_rate(k) for k in (
+        "mia_loss_auc", "mia_mentr_auc", "mia_confidence_auc", "mia_advantage",
+        "mia_tpr_at_1pct_fpr", "mia_tpr_at_5pct_fpr",
+    ))
+    queries = summary.get("extraction_queries_used")
+    extraction_measured = type(queries) is int and queries > 0 and has_rate("extraction_agreement_rate")
+    assessments = {}
+    nist = []
+    atlas = []
+    for name, mapping, measured in (
+        ("membership_inference", STANDARDS_MAPPING["privacy_mia"], mia_measured),
+        ("model_extraction", STANDARDS_MAPPING["privacy_extraction"], extraction_measured),
+    ):
+        blocked = mapping["nist_ai_100_2"] in flagged
+        if measured or blocked:
+            assessments[name] = "flagged" if blocked else "measured"
+            nist.append(mapping["nist_ai_100_2"])
+            atlas.extend(mapping["mitre_atlas"])
+    return {
+        **STANDARDS_MAPPING["privacy_mia"],
+        "nist_ai_100_2": next((category for category in nist if category in flagged), nist[0] if nist else "Unspecified"),
+        "nist_ai_100_2_categories": nist,
+        "mitre_atlas": atlas,
+        "assessments": assessments,
+    }
+
+
+def _dossier_dataset_fingerprint(
+    report: AdvVerifyReport,
+    x: torch.Tensor | Iterable[tuple[torch.Tensor, torch.Tensor]] | None,
+    y: torch.Tensor | None,
+) -> dict[str, Any] | None:
+    """Describe a supplied archive or fingerprint the reported tensor prefix, capped at 256."""
+    if x is None:
+        return None
+    if report.red_team is None:
+        return compute_dataset_fingerprint(x, y)
+
+    count = report.red_team.num_samples
+    scope = {"reported_num_samples": count, "max_samples": _DATASET_FINGERPRINT_LIMIT}
+    limit = min(count, _DATASET_FINGERPRINT_LIMIT)
+    if not isinstance(x, torch.Tensor):
+        # A second traversal could be shuffled, have different transforms, or already be exhausted.
+        reason = "evaluated_iterable_not_captured"
+    elif count <= 0:
+        reason = "no_evaluated_samples"
+    elif y is None or x.ndim == 0 or y.ndim == 0 or min(len(x), len(y)) < limit:
+        reason = "insufficient_tensor_samples"
+    else:
+        return {
+            **compute_dataset_fingerprint(x, y, max_samples=limit),
+            **scope, "scope": "reported_tensor_prefix",
+        }
+    return {**scope, "status": "unavailable", "reason": reason}
+
+
 def build_conformity_dossier(
     verify_report: AdvVerifyReport,
     *,
@@ -382,80 +738,75 @@ def build_conformity_dossier(
     x_eval: torch.Tensor | Iterable[tuple[torch.Tensor, torch.Tensor]] | None = None,
     y_eval: torch.Tensor | None = None,
     regression_diff: dict[str, Any] | None = None,
+    pre_measurement_criteria: dict[str, Any] | None = None,
     signing_key: str | bytes | None = None,
     repo_dir: str | Path | None = None,
 ) -> ConformityDossier:
     """Assemble and cryptographically seal a NIST AI 100-2 / EU AI Act Art. 15 conformity dossier."""
-    findings: list[dict[str, Any]] = []
+    backdoor_summary = _pillar_summary(verify_report.backdoor if backdoor_report is None else backdoor_report)
+    privacy_summary = _pillar_summary(verify_report.privacy if privacy_report is None else privacy_report)
+    quant_summary = _pillar_summary(verify_report.quantization if quant_report is None else quant_report)
+    if regression_diff is None:
+        regression_diff = verify_report.regression_diff
 
-    def _add_findings(flags: Iterable[str], severity: str, source: str) -> None:
+    findings: list[dict[str, Any]] = []
+    # Gate red_flags already includes errors from these reports. Preserve their original sources.
+    sources: dict[str, str] = {}
+    for summary, source in (
+        (backdoor_summary, "backdoor_auditor"),
+        (privacy_summary, "privacy_auditor"),
+        (quant_summary, "quantization_shift_auditor"),
+    ):
+        if summary is not None:
+            sources.update((flag, source) for flag in summary.get("red_flags", []))
+    if regression_diff is not None:
+        sources.update((flag, "regression_gate") for flag in regression_diff.get("regressions", []))
+
+    errors = dict.fromkeys([*verify_report.red_flags, *sources])
+    for severity, flags in (("error", errors), ("warning", dict.fromkeys(verify_report.warnings))):
         for flag in flags:
-            std = map_flag_to_standards(flag)
             findings.append(
                 {
-                    "rule_id": flag.split(":")[0] + ":" + flag.split(":")[1] if ":" in flag else flag,
-                    "source": source,
+                    "rule_id": ":".join(flag.split(":", 2)[:2]),
+                    "source": sources.get(flag, "evasion_verify_gate"),
                     "severity": severity,
                     "message": flag,
-                    "standards": std,
+                    "standards": map_flag_to_standards(flag),
                 }
             )
 
-    _add_findings(verify_report.red_flags, "error", "evasion_verify_gate")
-    _add_findings(verify_report.warnings, "warning", "evasion_verify_gate")
-
-    evasion_passed = bool(verify_report.passed)
-    backdoor_summary: dict[str, Any] | None = None
-    backdoor_status = "NOT_RUN"
-    backdoor_passed = True
-    if backdoor_report is not None:
-        backdoor_summary = backdoor_report.to_dict() if hasattr(backdoor_report, "to_dict") else dict(backdoor_report)
-        backdoor_passed = bool(backdoor_summary.get("passed", False))
-        backdoor_status = "PASS" if backdoor_passed else "FAIL"
-        _add_findings(backdoor_summary.get("red_flags", []), "error", "backdoor_auditor")
-
-    privacy_summary: dict[str, Any] | None = None
-    privacy_status = "NOT_RUN"
-    privacy_passed = True
-    if privacy_report is not None:
-        privacy_summary = privacy_report.to_dict() if hasattr(privacy_report, "to_dict") else dict(privacy_report)
-        privacy_passed = bool(privacy_summary.get("passed", False))
-        privacy_status = "PASS" if privacy_passed else "FAIL"
-        _add_findings(privacy_summary.get("red_flags", []), "error", "privacy_auditor")
-
-    quant_summary: dict[str, Any] | None = None
-    quant_status = "NOT_RUN"
-    quant_passed = True
-    if quant_report is not None:
-        quant_summary = quant_report.to_dict() if hasattr(quant_report, "to_dict") else dict(quant_report)
-        quant_passed = bool(quant_summary.get("passed", False))
-        quant_status = "PASS" if quant_passed else "FAIL"
-        _add_findings(quant_summary.get("red_flags", []), "error", "quantization_shift_auditor")
-
-    reg_passed = True if regression_diff is None else bool(regression_diff.get("passed", True))
-    overall_passed = evasion_passed and backdoor_passed and privacy_passed and quant_passed and reg_passed
-
+    ancillary_checks = {
+        "backdoor_audit_ok", "privacy_audit_ok", "quantization_shift_ok", "no_robustness_regression_ok"
+    }
+    evasion_checks = [passed for name, passed in verify_report.checks.items() if name not in ancillary_checks]
+    evasion_passed = all(evasion_checks) if evasion_checks else verify_report.passed
+    if any(flag not in sources for flag in verify_report.red_flags):
+        evasion_passed = False
     pillar_coverage = {
         "evasion_and_anti_masking": {
             "status": "PASS" if evasion_passed else "FAIL",
             **STANDARDS_MAPPING["evasion_adaptive_anti_masking"],
         },
-        "poisoning_and_backdoor": {
-            "status": backdoor_status,
-            **STANDARDS_MAPPING["backdoor_poisoning"],
-        },
-        "privacy_mia_and_extraction": {
-            "status": privacy_status,
-            **STANDARDS_MAPPING["privacy_mia"],
-        },
-        "deployment_quantization_shift": {
-            "status": quant_status,
-            **STANDARDS_MAPPING["quantization_shift"],
-        },
     }
+    for name, mapping, summary in (
+        ("poisoning_and_backdoor", "backdoor_poisoning", backdoor_summary),
+        ("privacy_mia_and_extraction", "privacy_mia", privacy_summary),
+        ("deployment_quantization_shift", "quantization_shift", quant_summary),
+    ):
+        status = "NOT_RUN" if summary is None else ("PASS" if summary.get("passed", False) else "FAIL")
+        standards = STANDARDS_MAPPING[mapping]
+        if mapping == "privacy_mia":
+            standards = _privacy_coverage(summary or {}, findings)
+        pillar_coverage[name] = {"status": status, **standards}
+    overall_passed = (
+        verify_report.passed
+        and not errors
+        and all(pillar["status"] != "FAIL" for pillar in pillar_coverage.values())
+        and (regression_diff is None or bool(regression_diff.get("passed", False)))
+    )
 
     model_fp = compute_model_fingerprint(model_or_fn) if model_or_fn is not None else None
-    data_fp = compute_dataset_fingerprint(x_eval, y_eval) if x_eval is not None else None
+    data_fp = _dossier_dataset_fingerprint(verify_report, x_eval, y_eval)
 
     dossier = ConformityDossier(
         schema_version="1.3.0",
@@ -472,8 +823,35 @@ def build_conformity_dossier(
         privacy_summary=privacy_summary,
         quantization_summary=quant_summary,
         regression_diff=regression_diff,
+        pre_measurement_criteria=(
+            dict(pre_measurement_criteria) if pre_measurement_criteria is not None else None
+        ),
     )
     return dossier.seal(signing_key=signing_key)
+
+
+def _legacy_class_index_bytes(unsigned: dict[str, Any]) -> bytes | None:
+    # v1.3.0 sorted integer class IDs before JSON converted them to strings.
+    summary = unsigned.get("backdoor_summary")
+    if unsigned.get("schema_version") != "1.3.0" or not isinstance(summary, dict):
+        return None
+    restored = dict(summary)
+    changed = False
+    for name in ("anomaly_indices", "trigger_l1_norms", "trigger_target_asrs"):
+        values = summary.get(name)
+        if not isinstance(values, dict) or not values:
+            continue
+        try:
+            indexed = {int(key): value for key, value in values.items()}
+        except (TypeError, ValueError):
+            return None
+        if {str(key) for key in indexed} != set(values):
+            return None
+        restored[name] = indexed
+        changed = True
+    if not changed:
+        return None
+    return _canonical_json_bytes({**unsigned, "backdoor_summary": restored})
 
 
 def verify_dossier_integrity(
@@ -490,7 +868,13 @@ def verify_dossier_integrity(
     expected_sha = hashlib.sha256(canon).hexdigest()
 
     errors: list[str] = []
-    if not hmac.compare_digest(recorded_sha, expected_sha):
+    if recorded_sha.isascii() and not hmac.compare_digest(recorded_sha, expected_sha):
+        legacy = _legacy_class_index_bytes(unsigned)
+        if legacy is not None and hmac.compare_digest(recorded_sha, hashlib.sha256(legacy).hexdigest()):
+            canon = legacy
+            expected_sha = recorded_sha
+
+    if not recorded_sha.isascii() or not hmac.compare_digest(recorded_sha, expected_sha):
         errors.append(f"SHA-256 digest mismatch: expected {expected_sha}, recorded {recorded_sha}")
 
     if signing_key is not None:
@@ -499,7 +883,7 @@ def verify_dossier_integrity(
         else:
             key_b = signing_key.encode("utf-8") if isinstance(signing_key, str) else bytes(signing_key)
             expected_hmac = hmac.new(key_b, canon, hashlib.sha256).hexdigest()
-            if not hmac.compare_digest(str(recorded_hmac), expected_hmac):
+            if not isinstance(recorded_hmac, str) or not recorded_hmac.isascii() or not hmac.compare_digest(recorded_hmac, expected_hmac):
                 errors.append("HMAC-SHA256 signature verification failed (invalid key or tampered payload).")
     return len(errors) == 0, errors
 
@@ -515,16 +899,32 @@ def export_sarif(
     """Export findings as a valid SARIF 2.1.0 JSON object for GitHub Security / GitLab CI tabs."""
     from wannado.adv import __version__
 
-    dossier = build_conformity_dossier(
-        verify_report,
-        backdoor_report=backdoor_report,
-        privacy_report=privacy_report,
-        quant_report=quant_report,
-    )
+    dossier = verify_report.dossier
+    if dossier is not None:
+        valid, errors = verify_dossier_integrity(dossier)
+        if not valid:
+            raise ValueError("Cannot export SARIF from a dossier with an invalid digest: " + ", ".join(errors))
+        # Gate callers pass the pillar objects used to seal the attached dossier. Existing
+        # callers may also explicitly request a different set of evidence for a separate export.
+        for report, key in (
+            (backdoor_report, "backdoor_summary"),
+            (privacy_report, "privacy_summary"),
+            (quant_report, "quantization_summary"),
+        ):
+            if report is not None and _pillar_summary(report) != _pillar_summary(dossier.get(key)):
+                dossier = None
+                break
+    if dossier is None:
+        dossier = build_conformity_dossier(
+            verify_report,
+            backdoor_report=backdoor_report,
+            privacy_report=privacy_report,
+            quant_report=quant_report,
+        ).to_dict()
     rules_by_id: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
 
-    for finding in dossier.findings:
+    for finding in dossier["findings"]:
         rule_id = str(finding["rule_id"])
         std = finding["standards"]
         if rule_id not in rules_by_id:
@@ -578,9 +978,9 @@ def export_sarif(
                 },
                 "results": results,
                 "properties": {
-                    "target_name": verify_report.target_name,
-                    "overall_passed": dossier.overall_passed,
-                    "dossier_sha256": dossier.dossier_sha256,
+                    "target_name": dossier["target_name"],
+                    "overall_passed": dossier["overall_passed"],
+                    "dossier_sha256": dossier["dossier_sha256"],
                 },
             }
         ],

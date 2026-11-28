@@ -119,7 +119,7 @@ class _TinyConvNet(nn.Module):
 
 class TestV130MoatUpgrades(unittest.TestCase):
     def test_version_and_citations(self) -> None:
-        self.assertEqual(__version__, "1.3.0")
+        self.assertEqual(__version__, "1.4.0")
         bib = export_citations(
             ["fast_at", "lora_awp", "neural_cleanse", "strip", "mia", "mentr", "lira", "extraction"],
             fmt="bibtex",

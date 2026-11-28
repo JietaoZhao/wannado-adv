@@ -104,11 +104,22 @@ class LoRALinear(nn.Module):
 
 
 class LoRAConv2d(nn.Module):
-    """Zero-dependency low-rank adapter wrapping an existing ``nn.Conv2d`` layer (groups=1)."""
+    """Low-rank adapter for a convolution with groups=1.
+
+    New adapters share the base layer's boundary padding. Legacy state dictionaries
+    retain their original forward behavior, including zero padding in the adapter.
+    """
 
     def __init__(self, base: nn.Conv2d, *, rank: int = 4, alpha: float = 8.0) -> None:
         super().__init__()
+        # PyTorch writes this per-module version into state_dict metadata.
+        self._version = 2
         self.base = base
+        # Keep a tensor-only checkpoint self-describing even after dict(state_dict()).
+        self.register_buffer(
+            "_base_padding_v2",
+            base.weight.new_empty(0, dtype=torch.uint8) if self._has_boundary_padding() else None,
+        )
         kh, kw = base.kernel_size if isinstance(base.kernel_size, tuple) else (base.kernel_size, base.kernel_size)
         in_flat = int(base.in_channels) * int(kh) * int(kw)
         r = max(1, min(int(rank), in_flat, int(base.out_channels)))
@@ -120,23 +131,49 @@ class LoRAConv2d(nn.Module):
         self.lora_b = nn.Parameter(torch.zeros((base.out_channels, r, 1, 1), device=dev, dtype=dt))
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
 
+    def _load_from_state_dict(
+        self, state_dict: dict[str, Any], prefix: str, local_metadata: dict[str, Any], *args: Any,
+    ) -> None:
+        if self._has_boundary_padding() and prefix + "lora_a" in state_dict:
+            marker = "_base_padding_v2"
+            if prefix + marker in state_dict:
+                self._version = 2
+                self._buffers[marker] = self.base.weight.new_empty(0, dtype=torch.uint8)
+            elif local_metadata.get("version", 1) == 1:
+                # Original PyTorch state_dicts and old tensor-only dictionaries.
+                self._version = 1
+                self._buffers[marker] = None
+            else:
+                raise RuntimeError(f"Missing LoRA padding format marker for {prefix!r}.")
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, *args)
+
+    def _has_boundary_padding(self) -> bool:
+        return self.base.padding_mode != "zeros" and any(self.base._reversed_padding_repeated_twice)
+
+    def _check_mergeable(self) -> None:
+        if self._version == 1 and self._has_boundary_padding():
+            # A zero update, including a freshly initialized v1 adapter, folds exactly.
+            if self.scaling == 0 or not self.lora_a.count_nonzero() or not self.lora_b.count_nonzero():
+                return
+            raise ValueError(
+                "Cannot guarantee a lossless merge for a legacy LoRA convolution with "
+                "different base and adapter padding. Keep this checkpoint in its unmerged form."
+            )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
-        hidden = F.conv2d(
-            x,
-            self.lora_a,
-            bias=None,
-            stride=self.base.stride,
-            padding=self.base.padding,
-            dilation=self.base.dilation,
-            groups=1,
-        )
+        if self._version == 1 and self._has_boundary_padding():
+            hidden = F.conv2d(x, self.lora_a, stride=self.base.stride, padding=self.base.padding,
+                              dilation=self.base.dilation)
+        else:
+            hidden = self.base._conv_forward(x, self.lora_a, None)
         delta = F.conv2d(hidden, self.lora_b, bias=None) * self.scaling
         return base_out + delta
 
     @torch.no_grad()
     def merge_to_conv2d(self) -> nn.Conv2d:
         """Fold ``scaling * (B * A)`` into ``self.base.weight`` and return the plain ``nn.Conv2d``."""
+        self._check_mergeable()
         b_mat = self.lora_b.squeeze(-1).squeeze(-1)  # (out_c, r)
         a_mat = self.lora_a.reshape(self.rank, -1)  # (r, in_c * kh * kw)
         delta_w = (b_mat @ a_mat).reshape_as(self.base.weight) * self.scaling
@@ -181,6 +218,11 @@ def inject_lora_adapters(
 
 def merge_lora_weights(model: nn.Module, *, unfreeze_base: bool = True) -> nn.Module:
     """Merge all ``LoRALinear`` / ``LoRAConv2d`` layers back into standard PyTorch layers (zero inference overhead)."""
+
+    # Validate the whole model before folding the first layer in-place.
+    for module in model.modules():
+        if isinstance(module, LoRAConv2d):
+            module._check_mergeable()
 
     def _walk(parent: nn.Module) -> None:
         for name, child in list(parent.named_children()):

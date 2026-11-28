@@ -59,7 +59,11 @@ class DefenseTrainResult:
 
 @dataclass
 class SmoothingCertificationResult:
-    """Certified L2 robustness summary returned by ``certify_randomized_smoothing()``."""
+    """Certified L2 robustness summary.
+
+    Coverage includes any non-abstaining certificate at the requested radius.
+    Certified accuracy also requires a correct prediction and is empty without labels.
+    """
 
     defense_id: str
     sigma: float
@@ -76,6 +80,7 @@ class SmoothingCertificationResult:
     radii: list[float] = field(default_factory=list)
     elapsed_seconds: float = 0.0
     citation: dict[str, Any] = field(default_factory=dict)
+    certified_coverage_at_radii: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

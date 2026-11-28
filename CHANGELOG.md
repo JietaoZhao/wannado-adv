@@ -2,6 +2,26 @@
 
 All notable changes to `wannado-adv` will be documented in this file.
 
+## [1.4.0] - 2026-11-28
+
+### Added
+- **External Asset Intake & Load-Bound Identity (`workspace/intake.py`, `adapters/deployment.py`, `cli_product.py`)**:
+  - Added `wannado-adv intake` (`inspect_assets`) to onboard local TorchScript (`.pt`/`.ts`) and ONNX (`.onnx`, including external tensor data files) drops with fixed evaluation samples, clean forward-parity verification, and preprocessing metadata into `intake.json`.
+  - Bound `OnnxModelAdapter` and `TorchScriptModelAdapter` directly to the exact bytes loaded into the runtime (hashing in-memory bytes and external ONNX data descriptors at load time) to eliminate post-load TOCTOU swaps.
+  - Added output-traceable quantization inspection across ONNX QDQ/QLinear/MatMulInteger graphs and PyTorch dynamic/static quantized TorchScript graphs, dynamically coupled to the live selected `output_index` / `evaluated_output_name`.
+- **Policy-Driven Release Review (`reporter/review.py`, `cli_product.py`)**:
+  - Added `wannado-adv review` (`review_evidence`) to evaluate verification archives against explicit release policies (`release.json`), cleanly separating **model risk**, **required pillar evidence completeness** (defaulting to all four pillars unless an explicit scoped subset is declared), and **archive authenticity** across terminal output, `decision.json`, and self-contained offline `review.html`.
+  - Enforces all policy constraints including strict real-deployment quantization proof (`require_real_quantization`), `allow_warnings`, regression limits, signature requirements, and unified load-bound file identity (`require_file_identity`).
+- **Portable Offline Signed Receipt Packs & Protocol-Bound Comparison (`reporter/receipt.py`, `cli_product.py`)**:
+  - Added `wannado-adv receipt pack`, `receipt verify`, and `receipt compare` (`pack_receipt`, `verify_receipt_pack`, `compare_receipt_packs`) with relative-path `receipt_manifest.json` hashing and optional HMAC-SHA256 authentication so delivered packs remain verifiable after move or rename without source code or model weights.
+  - Added native full-sample protocol records (`protocol.json`, without a 256-sample truncation cap) capturing preprocessing, seed, thresholds, pillar execution scope, selected deployment output (`output_index` / `evaluated_output_name`), and pre-measurement improvement criteria provenance (`pre_measurement_frozen` vs `pack_time_policy` vs compare-time overrides).
+  - Split `receipt compare` verdicts into `comparable`, `regression_passed`, and `formal_improvement_claim` — narrowing improvement scope strictly to evidenced pillars and requiring authenticated signed receipts plus pre-frozen or declared criteria.
+
+### Fixed
+- **Audit, Defense & Conformity Hardening (`audit/`, `defenses/`, `reporter/conformity.py`, `adapters/tasks.py`)**:
+  - Separated randomized smoothing abstention from misclassified samples in certified accuracy reporting and fixed LoRA weight-merging and segmentation edge cases.
+  - Hardened conformity dossier canonicalization, SARIF/baseline regression attribution, privacy query-count reporting, and `agent_kit` managed-block preservation.
+
 ## [1.3.0] - 2026-11-20
 
 ### Added

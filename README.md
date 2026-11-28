@@ -1,8 +1,8 @@
 # WannaDo Series: Autonomous AI Red-Teaming, Hardening & Certification Platform — `wannado-adv`
 
-> Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.3.0`**
+> Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.4.0`**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
 [![Attacks](https://img.shields.io/badge/attacks-35%20single--file-059669)](#quick-usage-python--cli)
 [![Defenses](https://img.shields.io/badge/defenses-6%20single--file%20%2B%20L2%20cert-7c3aed)](#quick-usage-python--cli)
@@ -108,6 +108,55 @@ wannado-adv cite fgsm pgd apgd_dlr trades mart randomized_smoothing --format bib
 ```
 
 </details>
+
+## Reviewing the evidence
+
+Use the `intake`, `review`, and `receipt` commands to onboard external assets, interpret release admission scope, and verify or compare portable receipt packs offline:
+
+```bash
+# 1. Onboard a local TorchScript/ONNX drop + fixed eval samples and verify clean forward parity
+wannado-adv intake ./drop --samples eval.npz --out ./adv_eval/intake
+
+# 2. Evaluate completed verification evidence against an explicit release policy (outputs decision.json + review.html)
+wannado-adv review ./adv_eval/outputs --policy release.json
+
+# 3. Package, move/rename, verify offline, and compare matched-protocol receipt packs (shared HMAC key via env var)
+wannado-adv receipt pack ./adv_eval/outputs --out ./receipt_pack --policy release.json --intake ./adv_eval/intake/intake.json --require-file-identity --key-env ADV_REVIEW_KEY
+wannado-adv receipt verify ./moved_receipt_pack --require-signature --require-file-identity --key-env ADV_REVIEW_KEY
+wannado-adv receipt compare ./base_pack ./candidate_pack --key-env ADV_REVIEW_KEY
+
+# 4. Improvement-criteria provenance (pre-measurement vs pack-time vs compare-time)
+# (a) Pre-measurement bound (sealed in conformity_dossier.json + native protocol.json BEFORE attacks run -> frozen_before_measurement=True):
+wannado-adv verify --interface ./adv_eval/interface.py --improvement-metric robust_acc --min-gain 0.05 --out-dir ./adv_eval/run_base
+wannado-adv verify --interface ./adv_eval/interface_hardened.py --improvement-metric robust_acc --min-gain 0.05 --out-dir ./adv_eval/run_cand
+# (b) Pack-time policy (added in release.json after measurement -> criteria_source=pack_time_policy, frozen_before_measurement=False)
+# (c) Compare-time criteria (recipient-supplied or override -> criteria_source=recipient_specified_at_compare / recipient_override_at_compare, frozen_before_measurement=False):
+wannado-adv receipt compare ./base_pack ./candidate_pack --improvement-metric robust_acc --min-gain 0.05 --key-env ADV_REVIEW_KEY
+```
+
+`review` separates **model risk**, **required evidence completeness** (defaulting to all four pillars unless an explicit scoped subset policy is supplied, and clearly distinguishing real deployment quantization from simulated quantization), and **archive authenticity** consistently across terminal output, `decision.json`, and offline `review.html`.
+
+`receipt verify` binds every delivered file (`review.html`, `decision.json`, `protocol.json`, `conformity_dossier.json`, `verification_report.sarif`, `paper_table.tex`, `references.bib`) by relative path in `receipt_manifest.json` so packs remain verifiable after moving or renaming without source code or model weights. `receipt compare` binds the full ordered evaluated sample set (`protocol.json`, no 256-sample cap), preprocessing, seed, thresholds, and required pillars, returning `INCOMPARABLE` whenever any protocol condition changes.
+
+Check the saved dossier with `verify_dossier_integrity(dossier, signing_key=key)` and compare
+`dossier_sha256` with the run properties in the accompanying SARIF file. SHA-256 checks the
+payload digest. The optional HMAC also verifies possession of the shared key. A baseline comparison
+requires at least one shared accuracy or output-drift metric. Missing baseline measurements in the
+current run and nonfinite values produce a failed comparison. Older flat summaries remain supported.
+
+Evaluation-slice fingerprints carrying `scheme="wannado-eval-slice-v2"` are stable across batch
+sizes for the same ordered inputs and labels. Compare hashes within the same scheme. Keep the
+original digest when verifying an archived dossier. A completed evaluation reports how many tensor
+samples the digest covers (up to 256). For an iterable whose evaluated values were not captured,
+the dossier records why that digest is unavailable. A callable descriptor identifies its wrapper
+configuration only.
+
+The standards crosswalk records project-assigned topics for human review. The dossier signature
+covers the evidence payload. An assessment of regulatory conformity requires separate review.
+
+For randomized smoothing, `certified_coverage_at_radii` is the fraction of all evaluated samples
+with a certificate at each radius. `certified_acc_at_radii` additionally requires a correct class
+prediction and is empty for unlabeled inputs. The sampling confidence applies to each input.
 
 ## Benchmarks & End-to-End Validation
 

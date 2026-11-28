@@ -250,16 +250,14 @@ class EvaluationReport:
 
     def to_latex(self) -> str:
         """Render publication-ready LaTeX booktabs table with threat-model and budget disclosures."""
+        # Translate once: inserted LaTeX escapes must not themselves be escaped.
+        escapes = str.maketrans({
+            "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "&": r"\&", "%": r"\%",
+            "$": r"\$", "#": r"\#", "_": r"\_", "^": r"\^{}", "~": r"\~{}",
+        })
+
         def _esc(val: str) -> str:
-            return (
-                val.replace("&", "\\&")
-                .replace("%", "\\%")
-                .replace("$", "\\$")
-                .replace("#", "\\#")
-                .replace("_", "\\_")
-                .replace("^", "\\^{}")
-                .replace("~", "\\~{}")
-            )
+            return val.translate(escapes)
 
         eps_desc = f"{self.eps:+.1f}\\,\\text{{dB JSR}}" if self.norm == "jsr_db" else f"{self.eps:.4g}"
         is_cls_report = self.clean_acc is not None

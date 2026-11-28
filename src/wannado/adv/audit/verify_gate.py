@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from wannado.adv.adapters.deployment import bind_callable_output_selection
 from wannado.adv.audit.red_team import RedTeamReport, auto_red_team
 from wannado.adv.reporter.conformity import (
     build_conformity_dossier,
+    build_pre_measurement_criteria_binding,
     compare_verdicts,
+    compute_dataset_fingerprint,
+    compute_model_fingerprint,
     export_sarif,
 )
 from wannado.adv.workspace.interface_manager import VictimInterface
@@ -39,6 +44,7 @@ class AdvVerifyReport:
     quantization: Any | None = None
     regression_diff: dict[str, Any] | None = None
     dossier: dict[str, Any] | None = None
+    protocol: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -138,9 +144,19 @@ def verify_robustness_gate(
     member_y: torch.Tensor | None = None,
     quantized_model_or_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     max_quant_robust_drop: float = 0.05,
+    preprocessing: dict[str, Any] | None = None,
+    required_pillars: Sequence[str] | None = None,
+    improvement_criteria: Mapping[str, Any] | str | Path | None = None,
     verbose: bool = False,
 ) -> AdvVerifyReport:
     """Execute automated red-team verification gate and emit machine-readable pass/fail verdict."""
+    # Bind optional improvement criteria BEFORE any model measurement begins!
+    pre_measurement_criteria_binding: dict[str, Any] | None = (
+        build_pre_measurement_criteria_binding(improvement_criteria)
+        if improvement_criteria is not None
+        else None
+    )
+
     target_name = "custom_victim"
     if interface_path is not None:
         p = Path(interface_path).resolve()
@@ -172,8 +188,11 @@ def verify_robustness_gate(
     resolved_norm = norm or "linf"
     resolved_eps = float(eps if eps is not None else (-10.0 if resolved_norm == "jsr_db" else 8.0 / 255.0))
 
+    # Resolve & pin output selection once so evasion/pillars use the same output for this run.
+    pinned_model_fn, model_output_sel = bind_callable_output_selection(model_or_fn)
+
     rt = auto_red_team(
-        model_or_fn,
+        pinned_model_fn,
         x,
         y,
         eps=resolved_eps,
@@ -257,7 +276,7 @@ def verify_robustness_gate(
         from wannado.adv.audit.backdoor_auditor import audit_backdoor
 
         backdoor_rep = audit_backdoor(
-            model_or_fn,
+            pinned_model_fn,
             x,
             y,
             max_samples=min(samples, 64),
@@ -274,7 +293,7 @@ def verify_robustness_gate(
         from wannado.adv.audit.privacy_auditor import audit_privacy
 
         privacy_rep = audit_privacy(
-            model_or_fn,
+            pinned_model_fn,
             member_data,
             x,
             member_y=member_y,
@@ -291,7 +310,7 @@ def verify_robustness_gate(
         from wannado.adv.adapters.deployment import audit_quantization_shift
 
         quant_rep = audit_quantization_shift(
-            model_or_fn,
+            pinned_model_fn,
             quantized_model_or_fn,
             x,
             y,
@@ -366,6 +385,7 @@ def verify_robustness_gate(
             x_eval=x,
             y_eval=y,
             regression_diff=regression_diff,
+            pre_measurement_criteria=pre_measurement_criteria_binding,
             signing_key=signing_key,
         )
         if emit_conformity_dossier
@@ -373,6 +393,199 @@ def verify_robustness_gate(
     )
     if dossier_obj is not None:
         verdict_obj.dossier = dossier_obj.to_dict()
+
+    prep_payload: dict[str, Any] = dict(preprocessing) if preprocessing is not None else {"mode": "raw_inputs"}
+    prep_canon = json.dumps(prep_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    prep_sha = hashlib.sha256(prep_canon).hexdigest()
+
+    def _serialize_bounds(bounds: tuple[Any, Any] | None) -> Any:
+        if bounds is None:
+            return None
+        out_b: list[Any] = []
+        for item in bounds:
+            if isinstance(item, torch.Tensor):
+                out_b.append(item.detach().cpu().tolist())
+            else:
+                out_b.append(item)
+        return out_b
+
+    executed_pillars = ["evasion_and_anti_masking"]
+    if backdoor_rep is not None:
+        executed_pillars.append("poisoning_and_backdoor")
+    if privacy_rep is not None:
+        executed_pillars.append("privacy_mia_and_extraction")
+    if quant_rep is not None:
+        executed_pillars.append("deployment_quantization_shift")
+    default_required = [
+        "evasion_and_anti_masking",
+        "poisoning_and_backdoor",
+        "privacy_mia_and_extraction",
+        "deployment_quantization_shift",
+    ]
+    resolved_required = sorted(set(required_pillars)) if required_pillars is not None else sorted(default_required)
+    quant_kind = (
+        str(getattr(quant_rep, "quantization_kind", "custom_callable"))
+        if quant_rep is not None
+        else "not_run"
+    )
+    quant_ev = (
+        dict(getattr(quant_rep, "quantization_evidence", {}))
+        if quant_rep is not None and isinstance(getattr(quant_rep, "quantization_evidence", None), dict)
+        else None
+    )
+
+    def _safe_slice_fp(
+        x_in: torch.Tensor | Iterable[tuple[torch.Tensor, torch.Tensor]] | None,
+        y_in: torch.Tensor | None,
+        cap: int,
+    ) -> dict[str, Any] | None:
+        if x_in is None:
+            return None
+        try:
+            if isinstance(x_in, torch.Tensor):
+                if y_in is None:
+                    return None
+                return compute_dataset_fingerprint(x_in, y_in, max_samples=cap)
+            return compute_dataset_fingerprint(x_in, y_in, max_samples=cap)
+        except Exception:  # noqa: BLE001
+            return None
+
+    pillar_protocols: dict[str, dict[str, Any]] = {
+        "evasion_and_anti_masking": {
+            "executed": True,
+            "num_samples": int(rt.num_samples),
+            "dataset_fingerprint": rt.evaluated_dataset_fingerprint,
+            "goal": str(goal),
+            "norm": str(resolved_norm),
+            "eps": float(resolved_eps),
+            "seed": int(seed),
+            **(
+                {
+                    "evaluated_output_index": model_output_sel["evaluated_output_index"],
+                    "evaluated_output_name": model_output_sel["evaluated_output_name"],
+                }
+                if model_output_sel is not None
+                else {}
+            ),
+        },
+        "poisoning_and_backdoor": (
+            {
+                "executed": True,
+                "num_samples": int(min(samples, 64)),
+                "dataset_fingerprint": _safe_slice_fp(x, y, min(samples, 64)),
+                "steps": int(backdoor_steps),
+                "seed": int(seed),
+            }
+            if backdoor_rep is not None
+            else {"executed": False, "num_samples": 0, "dataset_fingerprint": None}
+        ),
+        "privacy_mia_and_extraction": (
+            {
+                "executed": True,
+                "num_members": int(getattr(privacy_rep, "num_members", 0)),
+                "num_non_members": int(getattr(privacy_rep, "num_non_members", 0)),
+                "member_dataset_fingerprint": _safe_slice_fp(member_data, member_y, min(samples, 256)),
+                "non_member_dataset_fingerprint": _safe_slice_fp(x, y, min(samples, 256)),
+                "seed": int(seed),
+            }
+            if privacy_rep is not None
+            else {
+                "executed": False,
+                "num_members": 0,
+                "num_non_members": 0,
+                "member_dataset_fingerprint": None,
+                "non_member_dataset_fingerprint": None,
+            }
+        ),
+        "deployment_quantization_shift": (
+            {
+                "executed": True,
+                "num_samples": int(getattr(quant_rep, "num_samples", min(samples, 64))),
+                "dataset_fingerprint": _safe_slice_fp(x, y, min(samples, 64)),
+                "quantization_kind": quant_kind,
+                "evaluated_output_index": quant_ev.get("evaluated_output_index") if quant_ev else None,
+                "evaluated_output_name": quant_ev.get("evaluated_output_name") if quant_ev else None,
+                "quantization_evidence": quant_ev,
+                "max_quant_robust_drop": float(max_quant_robust_drop),
+                "seed": int(seed),
+            }
+            if quant_rep is not None
+            else {
+                "executed": False,
+                "num_samples": 0,
+                "dataset_fingerprint": None,
+                "quantization_kind": "not_run",
+                "quantization_evidence": None,
+            }
+        ),
+    }
+
+    run_model_fp = (
+        dossier_obj.model_fingerprint
+        if dossier_obj is not None
+        else compute_model_fingerprint(model_or_fn)
+    )
+    protocol_obj: dict[str, Any] = {
+        "schema_version": "1.3.0",
+        "dossier_sha256": dossier_obj.dossier_sha256 if dossier_obj is not None else None,
+        "target_name": target_name,
+        "task_type": rt.task_type,
+        "domain": rt.domain,
+        "seed": int(seed),
+        "goal": str(goal),
+        "norm": str(resolved_norm),
+        "eps": float(resolved_eps),
+        "clip_bounds": _serialize_bounds(clip_bounds),
+        "samples_requested": int(samples),
+        "samples_evaluated": int(rt.num_samples),
+        "dataset_full_fingerprint": rt.evaluated_dataset_fingerprint,
+        "preprocessing": prep_payload,
+        "preprocessing_sha256": prep_sha,
+        "thresholds": {
+            "min_clean_acc": float(min_clean_acc) if min_clean_acc is not None else None,
+            "min_robust_acc": float(min_robust_acc) if min_robust_acc is not None else None,
+            "max_output_drift": float(max_output_drift) if max_output_drift is not None else None,
+            "fail_on_red_flag": bool(fail_on_red_flag),
+            "max_quant_robust_drop": float(max_quant_robust_drop),
+            "max_robust_regression": float(max_robust_regression),
+            "max_clean_regression": float(max_clean_regression),
+        },
+        "pre_measurement_improvement_criteria": pre_measurement_criteria_binding,
+        "improvement_criteria_sha256": (
+            pre_measurement_criteria_binding["criteria_sha256"]
+            if pre_measurement_criteria_binding is not None
+            else None
+        ),
+        "required_pillars": resolved_required,
+        "executed_pillars": sorted(executed_pillars),
+        "quantization_kind": quant_kind,
+        "quantization_evidence": quant_ev,
+        "pillar_protocols": pillar_protocols,
+        **(
+            {
+                "model_evaluated_output_index": model_output_sel["evaluated_output_index"],
+                "model_evaluated_output_name": model_output_sel["evaluated_output_name"],
+            }
+            if model_output_sel is not None
+            else {}
+        ),
+        "model_fingerprint": run_model_fp,
+        "model_file_sha256": run_model_fp.get("file_sha256") if isinstance(run_model_fp, dict) else None,
+        "model_loaded_file_sha256": (
+            run_model_fp.get("loaded_file_sha256") if isinstance(run_model_fp, dict) else None
+        ),
+        "model_state_sha256": run_model_fp.get("state_sha256") if isinstance(run_model_fp, dict) else None,
+        "model_identity_basis": (
+            run_model_fp.get("identity_basis") if isinstance(run_model_fp, dict) else None
+        ),
+        "model_identity_bound_at": (
+            run_model_fp.get("identity_bound_at") if isinstance(run_model_fp, dict) else None
+        ),
+        "model_identity_source": (
+            run_model_fp.get("identity_source") if isinstance(run_model_fp, dict) else None
+        ),
+    }
+    verdict_obj.protocol = protocol_obj
 
     if out_dir is not None:
         out_root = Path(out_dir).resolve()
@@ -385,6 +598,9 @@ def verify_robustness_gate(
             d_md.write_text(dossier_obj.format_markdown(), encoding="utf-8")
             saved_files["conformity_dossier_json"] = str(d_json)
             saved_files["conformity_dossier_md"] = str(d_md)
+        proto_path = out_root / "protocol.json"
+        proto_path.write_text(json.dumps(protocol_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        saved_files["protocol"] = str(proto_path)
         sarif_out = Path(sarif_path).resolve() if sarif_path is not None else (out_root / "verification_report.sarif")
         sarif_out.parent.mkdir(parents=True, exist_ok=True)
         sarif_payload = export_sarif(
