@@ -2,6 +2,8 @@
 
 > Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.4.0`**
 
+*Wanna do an adversarial learning robustness test on your project?*
+
 [![Version](https://img.shields.io/badge/version-1.4.0-2563eb)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
 [![Attacks](https://img.shields.io/badge/attacks-35%20single--file-059669)](#quick-usage-python--cli)
